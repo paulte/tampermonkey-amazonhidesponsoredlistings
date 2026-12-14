@@ -18,21 +18,106 @@ on:
     types:
       - completed
   status: {}
+  workflow_run:
+    workflows: [Test]
+    types: [completed]
 
 permissions:
   contents: read
   pull-requests: read
 
 jobs:
+  test-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: read
+    outputs:
+      number: ${{ steps.gate.outputs.number }}
+      sha: ${{ steps.gate.outputs.sha }}
+    steps:
+      # Inspect GitHub metadata only. Never check out or run PR code here.
+      - name: Require successful Test on the current PR head
+        id: gate
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const repo = context.repo;
+            const payload = context.payload;
+            const wait = reason => core.notice(reason);
+            const event = payload.workflow_run ?? payload.check_suite;
+            const sha = payload.pull_request?.head.sha ?? event?.head_sha ?? payload.sha;
+            if (!sha) return wait('No PR head in event.');
+
+            let numbers = payload.pull_request
+              ? [payload.pull_request.number]
+              : (event?.pull_requests ?? []).map(pr => pr.number);
+            if (!numbers.length) {
+              const { data } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                ...repo, commit_sha: sha, per_page: 100
+              });
+              if (data.length === 100) return wait('Commit has too many PR associations.');
+              numbers = data.filter(pr => pr.head.sha === sha && pr.state === 'open' &&
+                pr.base.repo.full_name === repo.owner + '/' + repo.repo).map(pr => pr.number);
+            }
+            if (numbers.length !== 1) return wait('Event does not identify one open PR.');
+            const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: numbers[0] });
+            if (pr.state !== 'open' || pr.draft || pr.head.sha !== sha ||
+                !pr.labels.some(label => label.name === 'automerge')) {
+              return wait('PR is stale or not eligible for automerge.');
+            }
+
+            const { data } = await github.rest.actions.listWorkflowRuns({
+              ...repo, workflow_id: 'test.yml', event: 'pull_request',
+              head_sha: sha, branch: pr.head.ref, per_page: 100
+            });
+            if (data.total_count > data.workflow_runs.length) return wait('Too many matching Test runs.');
+            const runs = data.workflow_runs.filter(run => run.head_sha === sha &&
+              run.head_branch === pr.head.ref && run.head_repository?.id === pr.head.repo?.id &&
+              (!run.pull_requests.length || run.pull_requests.some(link => link.number === pr.number)));
+            const run = runs.sort((a, b) => b.run_number - a.run_number)[0];
+            if (!run || run.status !== 'completed' || run.conclusion !== 'success') {
+              return wait('Latest Test workflow is not successful for this PR head.');
+            }
+            const { data: attempt } = await github.rest.actions.listJobsForWorkflowRunAttempt({
+              ...repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100
+            });
+            if (attempt.total_count > attempt.jobs.length) return wait('Too many jobs in Test.');
+            const jobs = attempt.jobs.filter(job => job.name === 'test');
+            if (jobs.length !== 1 || jobs[0].status !== 'completed' || jobs[0].conclusion !== 'success') {
+              return wait('The actual test job has not succeeded.');
+            }
+            core.setOutput('number', String(pr.number));
+            core.setOutput('sha', sha);
+
   automerge:
+    needs: test-gate
+    if: needs.test-gate.outputs.number != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
     steps:
+      - name: Check the PR head did not change
+        id: current
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          PR_NUMBER: ${{ needs.test-gate.outputs.number }}
+          TESTED_SHA: ${{ needs.test-gate.outputs.sha }}
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: Number(process.env.PR_NUMBER)
+            });
+            if (pr.state === 'open' && !pr.draft && pr.head.sha === process.env.TESTED_SHA &&
+                pr.labels.some(label => label.name === 'automerge')) {
+              core.setOutput('ready', 'true');
+            }
       - id: automerge
+        if: steps.current.outputs.ready == 'true'
         name: automerge
         uses: paulte/automerge-action@795b1c01104f10bc5ba5b5ebfb266442e88249cd # v1.0.2
         env:
+          PULL_REQUEST: ${{ needs.test-gate.outputs.number }}
           MERGE_DELETE_BRANCH: true
           GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
